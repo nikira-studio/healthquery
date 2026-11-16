@@ -477,3 +477,86 @@ async def test_sql_guard_rejects_mutations_and_bad_statements():
     assert bad.status_code == 400
     assert multi.status_code == 400
     assert pragma.status_code == 400
+
+
+def _signed(body: bytes, key: str = "ingest-token") -> str:
+    import hashlib
+    import hmac
+
+    return "sha256=" + hmac.new(key.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
+async def _post_ingest(headers: dict[str, str], body: bytes):
+    transport = ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        return await client.post("/api/webhook/health", content=body, headers=headers)
+
+
+@pytest.mark.asyncio
+async def test_ingest_accepts_companion_signature_over_raw_body():
+    await init_db()
+    body = json.dumps(load_sample_health_payload()).encode("utf-8")
+    response = await _post_ingest({"X-Signature": _signed(body)}, body)
+    assert response.status_code == 200
+    assert response.json()["processed"] > 0
+    # uppercase hex is accepted; the key is the token text, so a hex-decoded key would not match
+    upper = "sha256=" + _signed(body)[len("sha256="):].upper()
+    assert (await _post_ingest({"X-Signature": upper}, body)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_ingest_rejects_bad_missing_or_malformed_signature():
+    await init_db()
+    body = json.dumps({"source": "health_connect"}).encode("utf-8")
+    other = _signed(b'{"source":"other"}')
+    for header in (other, _signed(body, key="wrong"), "sha256=" + "0" * 64, "sha256=zz", "md5=" + "0" * 32, _signed(body)[:-1], b"sha256=" + b"\xe9" * 64):
+        response = await _post_ingest({"X-Signature": header}, body)
+        assert response.status_code == 401, header
+        assert response.json()["detail"] == "Invalid ingest token"
+    # a signature over the original body does not cover a changed body
+    assert (await _post_ingest({"X-Signature": _signed(body)}, body + b" ")).status_code == 401
+    # nothing presented
+    missing = await _post_ingest({}, body)
+    assert missing.status_code == 401
+    assert missing.json()["detail"] == "Missing Authorization header"
+    # nothing was stored by the refused requests
+    rows = await fetch_all("SELECT batch_id FROM ingest_batches")
+    assert rows == []
+
+
+@pytest.mark.asyncio
+async def test_ingest_any_valid_credential_wins_over_a_stale_one():
+    await init_db()
+    body = json.dumps({"source": "health_connect"}).encode("utf-8")
+    good_sig = {"X-Signature": _signed(body)}
+    assert (await _post_ingest({**good_sig, "Authorization": "Bearer stale"}, body)).status_code == 200
+    assert (await _post_ingest({"X-Signature": "sha256=" + "0" * 64, "X-Webhook-Token": "ingest-token"}, body)).status_code == 200
+    assert (await _post_ingest({"Authorization": "Bearer wrong", "X-Webhook-Token": "ingest-token"}, body)).status_code == 200
+    assert (await _post_ingest({"Authorization": "Bearer wrong", "X-Webhook-Token": "also-wrong"}, body)).status_code == 401
+    # a non-ASCII credential is a 401, not a server error
+    assert (await _post_ingest({"X-Webhook-Token": "tökén".encode("latin-1")}, body)).status_code == 401
+    # the read token never opens the ingest route, signed or not
+    assert (await _post_ingest({"X-Signature": _signed(body, key="read-token")}, body)).status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_ingest_test_ping_is_authenticated_but_not_stored():
+    await init_db()
+    ping = json.dumps({"test": True, "message": "ping", "timestamp": "2026-11-16T07:00:00Z", "source": "health_connect"}).encode("utf-8")
+    assert (await _post_ingest({}, ping)).status_code == 401
+    response = await _post_ingest({"X-Signature": _signed(ping)}, ping)
+    assert response.status_code == 200
+    assert response.json()["batch_id"] is None
+    assert await fetch_all("SELECT batch_id FROM ingest_batches") == []
+
+
+@pytest.mark.asyncio
+async def test_payload_with_records_is_ingested_even_if_it_says_test():
+    await init_db()
+    payload = load_sample_health_payload()
+    payload["test"] = True
+    body = json.dumps(payload).encode("utf-8")
+    response = await _post_ingest({"X-Signature": _signed(body)}, body)
+    assert response.status_code == 200
+    assert response.json()["processed"] > 0
+    assert response.json()["batch_id"] is not None

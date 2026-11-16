@@ -89,10 +89,11 @@ In the companion app settings, set:
 | Field | Value |
 |-------|-------|
 | Webhook URL | `https://your-server/api/webhook/health` |
-| Auth header | `X-Webhook-Token` |
-| Auth token | your ingest token |
+| HMAC signing secret | your ingest token |
 
-The companion app handles syncing schedules. After the first sync, your data appears in the dashboard.
+No custom headers are needed. HealthQuery works with the companion app as it ships (tested with release 1.30.1): the app signs each request with `X-Signature: sha256=<HMAC-SHA256 of the raw body>`, and HealthQuery verifies it with your ingest token as the key. The app's **Send test ping** is accepted and not stored. `Authorization: Bearer <ingest token>` and the `X-Webhook-Token` header (see `HEALTHQUERY_AUTH_HEADER`) still work, and any one valid credential is enough.
+
+The companion app handles syncing schedules. After the first sync, your data appears in the dashboard. A first sync reads only the last 7 days; use the app's **Send history** to backfill older days.
 
 **What gets synced:** steps, distance, calories, heart rate, resting heart rate, heart rate variability, SpO2, sleep sessions and stages, weight, body fat, workouts, and more.
 
@@ -178,9 +179,9 @@ All variables go in `docker-compose.yml` under `healthquery` → `environment`.
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `HEALTHQUERY_INGEST_TOKEN` | Yes | — | Token the companion app sends with each sync |
+| `HEALTHQUERY_INGEST_TOKEN` | Yes | — | Secret that authenticates the companion app: the key for its `X-Signature` HMAC, or a token it sends in a header |
 | `HEALTHQUERY_READ_TOKEN` | Yes | — | Bearer token for trusted machine clients such as MCP and Agent Core |
-| `HEALTHQUERY_AUTH_HEADER` | No | `X-Webhook-Token` | Header the companion app sends the ingest token in |
+| `HEALTHQUERY_AUTH_HEADER` | No | `X-Webhook-Token` | Optional header that may carry the ingest token instead of a signature |
 | `HEALTHQUERY_LOG_LEVEL` | No | `INFO` | Log verbosity (`DEBUG`, `INFO`, `WARNING`) |
 | `HEALTHQUERY_LLM_BASE_URL` | No | — | OpenAI-compatible API base URL |
 | `HEALTHQUERY_LLM_MODEL` | No | — | Model name (e.g. `gpt-4o-mini`, `llama3`) |
